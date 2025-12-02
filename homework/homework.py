@@ -96,3 +96,181 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+
+
+import os
+import gzip
+import json
+import pickle
+import pandas as pd
+
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.neural_network import MLPClassifier
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import (
+    precision_score,
+    balanced_accuracy_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+)
+
+# Rutas (igual estilo que venías usando)
+TRAIN_PATH = "files/input/train_data.csv.zip"
+TEST_PATH = "files/input/test_data.csv.zip"
+MODEL_PATH = "files/models/model.pkl.gz"
+METRICS_PATH = "files/output/metrics.json"
+
+
+
+#Paso 1: limpieza de los datasets
+
+def limpiar_dataset(df: pd.DataFrame) -> pd.DataFrame:
+    #Renombrar columna objetivo
+    df = df.rename(columns={"default payment next month": "default"})
+
+    #Eliminar columna ID
+    df = df.drop(columns=["ID"], errors="ignore")
+
+    #Eliminar filas con datos faltantes
+    df = df.dropna()
+
+    #Eliminar registros con información no disponible
+    df = df[(df["EDUCATION"] != 0) & (df["MARRIAGE"] != 0)]
+
+    #EDUCATION > 4 -> 4
+    df.loc[df["EDUCATION"] > 4, "EDUCATION"] = 4
+
+    return df
+
+
+#jodido pipeline
+def build_pipeline(X: pd.DataFrame) -> Pipeline:
+    categorical_features = ["SEX", "EDUCATION", "MARRIAGE"]
+    numerical_features = [c for c in X.columns if c not in categorical_features]
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
+            ("num", StandardScaler(), numerical_features),
+        ],
+        remainder="passthrough",
+    )
+
+    pipeline = Pipeline(
+        steps=[
+            ("preprocessor", preprocessor),
+            ("selectk", SelectKBest(score_func=f_classif)),
+            ("pca", PCA()),
+            ("clf", MLPClassifier(max_iter=15000, random_state=42)),
+        ]
+    )
+
+    return pipeline
+
+
+
+def calcular_metricas(y_true, y_pred, dataset_name: str) -> dict:
+    return {
+        "type": "metrics",
+        "dataset": dataset_name,
+        "precision": precision_score(y_true, y_pred),
+        "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+        "recall": recall_score(y_true, y_pred),
+        "f1_score": f1_score(y_true, y_pred),
+    }
+
+
+def matriz_confusion_dict(y_true, y_pred, dataset_name: str) -> dict:
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+    return {
+        "type": "cm_matrix",
+        "dataset": dataset_name,
+        "true_0": {
+            "predicted_0": int(cm[0, 0]),
+            "predicted_1": int(cm[0, 1]),
+        },
+        "true_1": {
+            "predicted_0": int(cm[1, 0]),
+            "predicted_1": int(cm[1, 1]),
+        },
+    }
+
+
+
+def main():
+    #Cargar datos
+    df_train = pd.read_csv(TRAIN_PATH, index_col=False, compression="zip")
+    df_test = pd.read_csv(TEST_PATH, index_col=False, compression="zip")
+
+    #Paso 1: limpieza
+    df_train_clean = limpiar_dataset(df_train)
+    df_test_clean = limpiar_dataset(df_test)
+
+    #Paso 2: dividir en X e y
+    X_train = df_train_clean.drop(columns="default")
+    y_train = df_train_clean["default"]
+
+    X_test = df_test_clean.drop(columns="default")
+    y_test = df_test_clean["default"]
+
+    #Paso 3: pipeline
+    pipeline = build_pipeline(X_train)
+
+    #Paso 4: GridSearchCV
+    param_grid = {
+        "pca__n_components": [None],
+        "selectk__k": [20],
+        "clf__hidden_layer_sizes": [(50, 30, 40, 60)],
+        "clf__alpha": [0.28],
+        "clf__learning_rate_init": [0.001],
+    }
+
+    grid = GridSearchCV(
+        estimator=pipeline,
+        param_grid=param_grid,
+        cv=10,
+        scoring="balanced_accuracy",
+        refit=True,
+        n_jobs=-1,
+    )
+
+    grid.fit(X_train, y_train)
+
+    #Paso 5: guardar modelo comprimido
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+    with gzip.open(MODEL_PATH, "wb") as f:
+        pickle.dump(grid, f)
+
+    #redicciones
+    y_pred_train = grid.predict(X_train)
+    y_pred_test = grid.predict(X_test)
+
+    #Paso 6: métricas
+    metrics = [
+        calcular_metricas(y_train, y_pred_train, "train"),
+        calcular_metricas(y_test, y_pred_test, "test"),
+    ]
+
+    #Paso 7: matrices de confusión
+    metrics.append(matriz_confusion_dict(y_train, y_pred_train, "train"))
+    metrics.append(matriz_confusion_dict(y_test, y_pred_test, "test"))
+
+    #Guardar metrics.json
+    os.makedirs(os.path.dirname(METRICS_PATH), exist_ok=True)
+    with open(METRICS_PATH, "w") as f:
+        for entry in metrics:
+            json.dump(entry, f)
+            f.write("\n")
+
+    print("Train score (balanced_accuracy):", grid.score(X_train, y_train))
+    print("Test score  (balanced_accuracy):", grid.score(X_test, y_test))
+
+
+if __name__ == "__main__":
+    main()
+
